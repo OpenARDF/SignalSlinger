@@ -1,0 +1,43 @@
+{
+  "capturedAtLocal": "2027-01-01T15:04:05.842520",
+  "host": "macOS USB serial with dummy load",
+  "device": "SignalSlinger HW 3.5",
+  "initialVersion": "2.1.0",
+  "readback": {
+    "sw": "2.1.1",
+    "bootloader": "BL0.13",
+    "proto": 1,
+    "app": "0x2000",
+    "baud": 115200,
+    "clock": "Synchronized, tick verified",
+    "configurationGroupsMatched": 15,
+    "transmissionsEnabled": false,
+    "faultCount": 0
+  },
+  "programming": {
+    "engine": "SerialSlinger desktop updater",
+    "applicationSha256": "fb0fe153d346b88e2b552cab2cf29167c77b9beff94eba214ca4ef3060b6c6c7",
+    "pagesCrcVerified": 236,
+    "resetPageLast": true,
+    "programmedBootloader": false
+  },
+  "diagnosticBuild": "2.1.0h",
+  "clockGainSeconds": {
+    "in-slot": 0.192,
+    "idle2": 0.2354,
+    "expired": 0.1956,
+    "canceled": 0.0509
+  },
+  "passedCases": [
+    "on",
+    "fault",
+    "idle",
+    "expiry",
+    "cancel",
+    "negative"
+  ],
+  "notes": [
+    "The diagnostic application forced watchdog stalls and simulated Si5351 short reads. The clean release application omits these hooks.",
+    "The saved schedule remained unchanged. Hardware status was read over USB. No RF instrument was used."
+  ]
+}

@@ -38,11 +38,13 @@ function fail(message) {
 }
 
 function parseArguments(argv) {
-  const options = { hardware: null, skipValidate: false };
+  const options = { hardware: null, skipValidate: false, testUpdate: false };
   for (let index = 0; index < argv.length; index += 1) {
     if (argv[index] === "--hardware") {
       options.hardware = argv[index + 1];
       index += 1;
+    } else if (argv[index] === "--test-update") {
+      options.testUpdate = true;
     } else if (argv[index] === "--skip-validate") {
       options.skipValidate = true;
     } else {
@@ -52,6 +54,7 @@ function parseArguments(argv) {
   if (!["3.4", "3.5"].includes(options.hardware)) {
     fail("--hardware must be 3.4 or 3.5");
   }
+  if (options.testUpdate && options.skipValidate) fail("Test updates require verification.");
   return options;
 }
 
@@ -248,7 +251,10 @@ function main() {
     "utf8",
   );
   const version = readDefineString(definitions, "SW_REVISION");
-  if (!/^\d+\.\d+\.\d+$/u.test(version) || Number(version.split(".")[0]) < 2) {
+  // Only explicit test updates may carry an iterative suffix. Their archive
+  // contains one application and can never be a first-install image.
+  const versionPattern = options.testUpdate ? /^\d+\.\d+\.\d+[a-z]+$/u : /^\d+\.\d+\.\d+$/u;
+  if (!versionPattern.test(version) || Number(version.split(".")[0]) < 2) {
     fail(`SW_REVISION must be a bootloader-capable semantic version; got ${version}`);
   }
   const product = readDefineString(definitions, "PRODUCT_NAME_SHORT");
@@ -288,6 +294,7 @@ function main() {
   const outputRoot = join(
     workspaceRoot,
     "release-packages",
+    options.testUpdate ? "test-updates" : "",
     `SignalSlinger-${version}-${board}`,
   );
   rmSync(outputRoot, { recursive: true, force: true });
@@ -309,7 +316,6 @@ function main() {
     Object.entries(names).map(([key, value]) => [key, join(outputRoot, value)]),
   );
 
-  writeFileSync(output.firstInstall, encodeIntelHex(firstInstallImage), "ascii");
   const files = [
     packageFile(
       appHexPath,
@@ -317,54 +323,59 @@ function main() {
       "update",
       "For SerialSlinger to update a SignalSlinger that already supports software updates.",
     ),
-    packageFile(
-      output.firstInstall,
-      output.firstInstall,
-      "first-install",
-      "For workshop setup of a new board using a programmer.",
-    ),
-    packageFile(
-      bootHexPath,
-      output.bootloader,
-      "setup-helper",
-      "Used by workshop setup tools when installing update support.",
-    ),
   ];
+  if (!options.testUpdate) {
+    writeFileSync(output.firstInstall, encodeIntelHex(firstInstallImage), "ascii");
+    files.push(
+      packageFile(
+        output.firstInstall,
+        output.firstInstall,
+        "first-install",
+        "For workshop setup of a new board using a programmer.",
+      ),
+      packageFile(
+        bootHexPath,
+        output.bootloader,
+        "setup-helper",
+        "Used by workshop setup tools when installing update support.",
+      ),
+    );
 
-  writeFileSync(
-    output.setupLauncher,
-    workshopSetupScript({
-      board,
-      version: friendlyVersion,
-      bootloaderFile: names.bootloader,
-      applicationFile: names.update,
-    }),
-    "utf8",
-  );
-  files.push(packageFile(
-    output.setupLauncher,
-    output.setupLauncher,
-    "workshop-setup-launcher",
-    "Friendly setup launcher for adding software-update support with a programmer.",
-  ));
-  for (const [sourceName, kind, purpose] of [
-    [
-      "provision-bootloader.ps1",
-      "workshop-setup-tool",
-      "Advanced setup tool used by the friendly setup launcher.",
-    ],
-    [
-      "test-bootloader-serial.ps1",
-      "workshop-setup-tool",
-      "Serial verification tool used after adding software-update support.",
-    ],
-  ]) {
+    writeFileSync(
+      output.setupLauncher,
+      workshopSetupScript({
+        board,
+        version: friendlyVersion,
+        bootloaderFile: names.bootloader,
+        applicationFile: names.update,
+      }),
+      "utf8",
+    );
     files.push(packageFile(
-      join(workspaceRoot, sourceName),
-      join(outputRoot, sourceName),
-      kind,
-      purpose,
+      output.setupLauncher,
+      output.setupLauncher,
+      "workshop-setup-launcher",
+      "Friendly setup launcher for adding software-update support with a programmer.",
     ));
+    for (const [sourceName, kind, purpose] of [
+      [
+        "provision-bootloader.ps1",
+        "workshop-setup-tool",
+        "Advanced setup tool used by the friendly setup launcher.",
+      ],
+      [
+        "test-bootloader-serial.ps1",
+        "workshop-setup-tool",
+        "Serial verification tool used after adding software-update support.",
+      ],
+    ]) {
+      files.push(packageFile(
+        join(workspaceRoot, sourceName),
+        join(outputRoot, sourceName),
+        kind,
+        purpose,
+      ));
+    }
   }
 
   const sourceCommit = git("rev-parse", "HEAD");
@@ -393,7 +404,7 @@ function main() {
       startAddress: `0x${appStart.toString(16).toUpperCase()}`,
       bytesInImage: appSummary.count,
     },
-    firstInstall: {
+    firstInstall: options.testUpdate ? undefined : {
       fileName: names.firstInstall,
       bytesInImage: firstInstallSummary.count,
     },
@@ -409,7 +420,7 @@ function main() {
       appStartAddress: `0x${appStart.toString(16).toUpperCase()}`,
       flashBytes,
     },
-    workshopSetup: {
+    workshopSetup: options.testUpdate ? undefined : {
       setupHelperFileName: names.bootloader,
       setupLauncherFileName: names.setupLauncher,
       provisioningScriptFileName: "provision-bootloader.ps1",
@@ -453,7 +464,20 @@ function main() {
     "Information SerialSlinger reads to choose and verify files.",
   );
 
-  const readme = `SignalSlinger ${friendlyVersion}
+  const readme = options.testUpdate ? `SignalSlinger ${friendlyVersion} test update for ${board}
+
+This ZIP contains only the application for a unit with software update support.
+It leaves the bootloader in place. Use desktop SerialSlinger for local files.
+
+1. Extract the ZIP and keep its files together.
+2. Connect the Configuration Cable and load the unit. Verify ${board}.
+3. Choose Update SignalSlinger, then Choose Local File.
+4. Select ${names.releaseInfo}
+5. Keep the cable connected through programming, clock sync and settings verification.
+6. Check the reported firmware version and confirm the clock and event settings.
+
+This is an unpublished bench build. Verify timing with a dummy load before field use.
+` : `SignalSlinger ${friendlyVersion}
 
 This folder is intended for release uploads and for the SerialSlinger app.
 
@@ -494,12 +518,7 @@ For normal use, open SerialSlinger and let it choose the correct hardware file.
   );
 
   const archiveNames = [
-    names.update,
-    names.firstInstall,
-    names.bootloader,
-    names.setupLauncher,
-    "provision-bootloader.ps1",
-    "test-bootloader-serial.ps1",
+    ...files.map((entry) => entry.fileName),
     names.releaseInfo,
     names.checksums,
     names.readme,
@@ -515,6 +534,7 @@ For normal use, open SerialSlinger and let it choose the correct hardware file.
       join(workspaceRoot, "scripts", "validate-avr-release-package.mjs"),
       "--package-dir",
       outputRoot,
+      ...(options.testUpdate ? ["--test-update"] : []),
     ]);
   }
 

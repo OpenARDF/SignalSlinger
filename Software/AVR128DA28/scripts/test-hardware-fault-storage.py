@@ -21,6 +21,10 @@ assert "code != HARDWARE_FAULT_RTC && timeIsSet()" in record_detection
 assert "recordHardwareFault(code" in record_detection
 assert "recordDetectedHardwareFault(HARDWARE_FAULT_RTC);" in main
 assert "recordDetectedHardwareFault(HARDWARE_FAULT_TRANSMITTER);" in main
+assert "HARDWARE_FAULT_WATCHDOG" in main, "no watchdog history"
+assert "HARDWARE_FAULT_STALL" in main, "inferred stalls must not claim a confirmed hardware reset"
+recovery = (root / "SignalSlinger/include/recovery_runtime.h").read_text()
+assert "recordDetectedHardwareFault(HARDWARE_FAULT_I2C)" in recovery, "no I2C history"
 handler_start = main.index("case SB_MESSAGE_HARDWARE_FAULTS:")
 handler_end = main.index("case SB_MESSAGE_UI_DIAGNOSTICS:", handler_start)
 handler = main[handler_start:handler_end]
@@ -53,6 +57,16 @@ int main() {
     storage.fill(0xff);
     HardwareFaultRecord records[8] = {};
     assert(hardwareFaultHistoryCapacity() == 8);
+    static_assert(HARDWARE_FAULT_WATCHDOG == 3 && HARDWARE_FAULT_I2C == 4);
+    assert(recordHardwareFault(HARDWARE_FAULT_WATCHDOG, 0, false));
+    assert(recordHardwareFault(HARDWARE_FAULT_I2C, 1788527000, true));
+    assert(!recordHardwareFault(HARDWARE_FAULT_I2C, 1788527010, true));
+    assert(recordHardwareFault(HARDWARE_FAULT_STALL, 1788527010, true));
+    assert(readHardwareFaultHistory(records, 8) == 3);
+    assert(records[2].code == 5 && records[2].detected_at == 1788527010);
+    assert(records[0].code == 3 && !records[0].flags && !records[0].detected_at);
+    assert(records[1].code == 4 && records[1].detected_at == 1788527000);
+    clearHardwareFaultHistory();
     assert(readHardwareFaultHistory(records, 8) == 0);
     assert(recordHardwareFault(HARDWARE_FAULT_TRANSMITTER, 1788527000, true));
     assert(!recordHardwareFault(HARDWARE_FAULT_RTC, 0, true));

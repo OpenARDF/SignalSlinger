@@ -109,6 +109,16 @@ bool si5351_read_int_status(Si5351IntStatus *);
 #endif
 
 bool g_si5351_initialized = false;
+// Both interrupts and foreground callers use this bus. Only the foreground
+// consumes the latch and persists it, once the complete retry budget is spent.
+static volatile bool transferFaultPending = false;
+
+bool takeSi5351TransferFault(void)
+{
+	bool pending = transferFaultPending;
+	transferFaultPending = false;
+	return pending;
+}
 
 /*///////////////////////////////////////////////////////////////////////////////////////////////////////////////////// */
 /* Public functions */
@@ -117,11 +127,6 @@ bool g_si5351_initialized = false;
 void si5351_shutdown_comms(void)
 {
 	I2C_0_Shutdown();
-}
-
-void si5351_start_comms(void)
-{
-	I2C_0_Init();
 }
 
 /**
@@ -423,10 +428,7 @@ static bool si5351SetFrequencyInternal(Frequency_Hz freq_Fout,
 
 	f_err = freq_Fout - fout_calc;
 #else
-	if(freq_VCO)
-	{
-		set_pll(freq_VCO, target_pll);
-	}
+	if(freq_VCO && set_pll(freq_VCO, target_pll)) return true;
 #endif
 
 	/* Block 5: */
@@ -1229,6 +1231,7 @@ bool si5351_write_bulk(uint8_t regAddr, uint8_t *data, uint8_t bytes)
 	bool fail = true;
 	while(--tries && (fail = I2C_0_SendData(SI5351_I2C_SLAVE_ADDR, regAddr, data, bytes) != bytes))
 		;
+	if(fail) transferFaultPending = true;
 	return (fail);
 }
 
@@ -1246,6 +1249,7 @@ bool si5351_read_bulk(uint8_t regAddr, uint8_t *data, uint8_t bytes)
 	bool fail = true;
 	while(--tries && (fail = I2C_0_GetData(SI5351_I2C_SLAVE_ADDR, regAddr, data, bytes) != bytes))
 		;
+	if(fail) transferFaultPending = true;
 	return (fail);
 }
 

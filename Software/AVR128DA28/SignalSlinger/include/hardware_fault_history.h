@@ -2,6 +2,7 @@
 #define SIGNALSLINGER_HARDWARE_FAULT_HISTORY_H
 
 #include <stddef.h>
+#include "record_checksum.h"
 #include <stdint.h>
 
 /* Stable values used both in EEPROM and on the serial protocol. */
@@ -10,6 +11,9 @@ enum HardwareFaultCode : uint8_t
 	HARDWARE_FAULT_NONE = 0,
 	HARDWARE_FAULT_RTC = 1,
 	HARDWARE_FAULT_TRANSMITTER = 2,
+	HARDWARE_FAULT_WATCHDOG = 3,
+	HARDWARE_FAULT_I2C = 4,
+	HARDWARE_FAULT_STALL = 5, // BL0.13 discarded the exact reset cause.
 	HARDWARE_FAULT_MAX = 8
 };
 
@@ -31,15 +35,7 @@ static_assert(sizeof(HardwareFaultRecord) == 10, "Persistent hardware fault reco
 
 inline uint16_t hardwareFaultRecordChecksum(const HardwareFaultRecord &record)
 {
-	const uint8_t *bytes = (const uint8_t *)&record;
-	uint16_t crc = 0xffff;
-	for(size_t i = 0; i < offsetof(HardwareFaultRecord, checksum); ++i)
-	{
-		crc ^= (uint16_t)bytes[i] << 8;
-		for(uint8_t bit = 0; bit < 8; ++bit)
-			crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
-	}
-	return crc;
+	return recordChecksum(record);
 }
 
 inline bool hardwareFaultRecordValid(const HardwareFaultRecord &record)

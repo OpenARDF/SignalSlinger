@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "record_checksum.h"
 #include <string.h>
 
 /* Wire values are stable. Pauses and resumes are history, not successful finishes. */
@@ -31,14 +32,7 @@ struct __attribute__((packed)) SessionRecord {
 static_assert(sizeof(SessionRecord) == 30, "Persistent session record layout changed");
 
 inline uint16_t sessionRecordChecksum(const SessionRecord& record) {
-    const uint8_t* bytes = (const uint8_t*)&record;
-    uint16_t crc = 0xffff;
-    for(size_t i = 0; i < offsetof(SessionRecord, checksum); ++i) {
-        crc ^= (uint16_t)bytes[i] << 8;
-        for(uint8_t bit = 0; bit < 8; ++bit)
-            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
-    }
-    return crc;
+    return recordChecksum(record);
 }
 inline bool sessionRecordValid(const SessionRecord& record) {
     return record.magic == 0xa7 && record.version == 1 && record.action >= SESSION_STARTED &&
