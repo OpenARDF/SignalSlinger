@@ -6,6 +6,9 @@ import tempfile
 
 root = Path(__file__).resolve().parent.parent
 main = (root / 'SignalSlinger/main.cpp').read_text()
+defs = (root / 'SignalSlinger/defs.h').read_text()
+timers = defs[defs.index('#define OCR2A_OVF_FREQ_300'):defs.index('\n', defs.index('#define TIMER2_0_5HZ'))]
+countdowns = next(line for line in main.splitlines() if line.startswith('static volatile uint16_t g_adcCountdownCount['))
 binio = (root / 'SignalSlinger/src/binio.cpp').read_text()
 definitions = (root / 'SignalSlinger/include/binio.h').read_text()
 
@@ -48,7 +51,7 @@ static bool g_foreground_check_for_long_wakeup_press=false, g_charge_battery=fal
 static float g_external_voltage=0.1f, g_internal_bat_voltage=4.2f;
 static int g_temperature_fresh_seconds=10;
 static ADC_Active_Channel_t g_adcChannelOrder[] = { ADCInternalBatteryVoltage, ADCExternalBatteryVoltage, ADCTemperature };
-static uint16_t g_adcCountdownCount[] = {2000,2000,4000};
+''' + timers + '\n' + countdowns + r'''
 static uint16_t g_lastConversionResult[3] = {};
 static ExternalBatteryFeedback g_external_battery_feedback;
 enum Blink_t { LEDS_OFF, LEDS_GREEN_BLINK_FAST, LEDS_GREEN_BLINK_SLOW, LEDS_GREEN_ON_CONSTANT };
@@ -127,6 +130,10 @@ void restart() {
     externalSampleTicks.clear();g_external_voltage=0.1f;
 }
 int main() {
+    // Start with the real power-on countdowns. At 300 Hz, the first
+    // temperature reading must precede the ten-second protection timeout.
+    advance(9 * 300);
+    assert(conversions[ADCTemperature] && "first temperature sample can expire during recovery");
     // A charging request must not mask the low-battery warning. Exercise the
     // exact external threshold and both normal and low internal-battery states.
     for(bool charging : {false, true}) {

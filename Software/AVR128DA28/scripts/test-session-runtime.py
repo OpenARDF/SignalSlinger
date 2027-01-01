@@ -136,6 +136,7 @@ static bool currentLoadedEventWindowCanceled(void);
 static bool manualTestInProgress(void);
 static bool handleScheduledButtonHold(void);
 static void cancelEventFromButton(void);
+static void invalidateWatchdogStamp();
 void suspendEvent(SessionReason reason=REASON_SETTINGS);
 bool startEventUsingRTC(void);
 void setupForFox(Fox_t fox, EventAction_t action);
@@ -149,7 +150,8 @@ bool getDisableTransmissions() { return disabled; }
 bool txIsInitialized() { return powered; }
 static bool cancelManualTransientState(void);
 void keyTransmitter(bool on) { keyed=on; }
-bool powerToTransmitter(bool on) { powered=on; if(on) ++rf_power_ons; return true; }
+static bool failPower=false;
+bool powerToTransmitter(bool on) { powered=on && !failPower; if(on) ++rf_power_ons; return !on || !failPower; }
 bool txExitCalibrationCarrier() {
     if(!calibration_active) return false;
     calibration_active=false;keyed=false;powered=false;++calibration_exits;return false;
@@ -217,6 +219,31 @@ input_policy='''void sampleButton() {
 calibration_exit_begin=source.index('\t\t\tif(g_foreground_exit_calibration)')
 calibration_exit_end=source.index('\n\t\t\tuint16_t counted_presses', calibration_exit_begin)
 calibration_exit_policy='void serviceCalibrationButtonExit() {\n'+source[calibration_exit_begin:calibration_exit_end]+'\n}\n'
+# Substitute only the AVR watchdog instruction and hardware registers.
+recovery = r'''
+#include "watchdog_progress.h"
+volatile WatchdogProgress watchdogProgress = {};
+#include "watchdog_recovery.h"
+#include "hardware_fault_history.h"
+#define ON true
+enum { RSTCTRL_WDRF_bm=8, WDT_SYNCBUSY_bm=1, WDT_PERIOD_4KCLK_gc=10 };
+static struct { uint8_t STATUS, CTRLA; } WDT;
+static struct { uint16_t CNT; } RTC;
+static unsigned feeds, faults[9];
+static bool g_key_timer_ran, g_clock_estimated, keyFault, transferFault;
+void ccp_write_io(void* target,uint8_t value) { *static_cast<uint8_t*>(target)=value; }
+bool takeTxKeyFault() { bool result=keyFault; keyFault=false; return result; }
+bool takeSi5351TransferFault() { bool result=transferFault; transferFault=false; return result; }
+void recordDetectedHardwareFault(uint8_t code) { ++faults[code]; }
+static volatile uint8_t watchdog_bytes[sizeof(WatchdogStamp)];
+static void refreshHardwareWatchdog() { ++feeds; }
+#include "recovery_runtime.h"
+'''
+# Keep the existing session tests' launch counter, but also exercise the
+# actual launch policy on recovered windows and failed RF bring-up.
+for sig in ['loadedEventShouldBeEnabled()', 'launchLoadedEvent(void)']:
+    recovery += function('bool __attribute__((optimize("O0"))) ' + sig).replace(
+        '__attribute__((optimize("O0"))) ', '').replace('launchLoadedEvent(void)', 'launchRecoveredWindow(void)') + '\n'
 tests = r'''
 
 void seedManualWake(bool exhausted=true) {
@@ -546,6 +573,92 @@ void testUiBenchHooks() {
     puts("UI bench: inactive passthrough, bounded input/release, busy/sleep/physical guards, parser limits, trace wrap/freeze passed.");
 }
 
+void testWatchdog() {
+    // Normal BL0.13 entry takes 1500 loop iterations. The updater's R path
+    // has the USART address in the same register pair instead.
+    assert(legacyStallHandoff(0,0,1,0,13,0,1500,true));
+    for(unsigned causes : {1u,2u,3u}) assert(!legacyStallHandoff(0,0,1,0,13,causes,1500,true));
+    for(unsigned elapsed : {0u,100u,1499u,0x820u}) assert(!legacyStallHandoff(0,0,1,0,13,0,elapsed,true));
+    assert(!legacyStallHandoff(8,0,1,0,13,0,1500,true));
+    assert(!legacyStallHandoff(0,0x53,1,0,13,0,1500,true));
+    assert(!legacyStallHandoff(0,0,2,0,13,0,1500,true));
+    assert(!legacyStallHandoff(0,0,1,0,12,0,1500,true));
+    assert(!legacyStallHandoff(0,0,1,0,13,0,1500,false));
+    assert(!watchdogProgress.stalled());
+    startWatchdog();assert(WDT.CTRLA==WDT_PERIOD_4KCLK_gc);
+    g_evteng_on_air_seconds=60;g_evteng_off_air_seconds=240;g_evteng_intra_cycle_delay_time=120;
+    calibration_active=false;seedScheduledButton(1,false,120);
+    serviceWatchdog(false);assert(feeds==0);
+    g_key_timer_ran=true;serviceWatchdog(false);assert(feeds==1);
+    g_key_timer_ran=true;serviceWatchdog(false);assert(feeds==1);
+    for(unsigned i=0;i<1499;i++) watchdogProgress.tick();
+    assert(!watchdogProgress.stalled() && feeds==1);
+    watchdogProgress.tick();
+    assert(watchdogProgress.stalled() && feeds==1);
+    auto stamp=consumeWatchdogStamp();
+    assert(!watchdogProgress.stalled());
+    assert(!validWatchdogStamp(consumeWatchdogStamp()));
+    assert(watchdogEpoch(stamp,true)==now+6 && stamp.day==1);
+    assert(watchdogScheduleMatches(stamp,g_event_start_epoch,g_event_finish_epoch,g_days_to_run));
+    // Simulate a fresh application boot and three seconds of RTC-counted bring-up.
+    g_evteng_event_enabled=g_evteng_event_commenced=false;
+    g_schedule_day_index=stamp.day;now=watchdogEpoch(stamp,true)+3;
+    assert(reloadLoadedEventWindowFromSavedSettings());
+    assert(loadedEventShouldBeEnabled() && launchRecoveredWindow());
+    assert(g_evteng_event_enabled && g_evteng_on_the_air==51 && powered);
+    now=g_evteng_loaded_finish_epoch;
+    assert(!activateEventEngineUsingCurrentSettings(g_evteng_loaded_start_epoch,g_evteng_loaded_finish_epoch));
+    assert(reloadLoadedEventWindowFromSavedSettings() && g_schedule_day_index==2);
+    now=g_evteng_loaded_finish_epoch;
+    assert(!reloadLoadedEventWindowFromSavedSettings() && g_schedule_day_index==3);
+
+    seedScheduledButton(0,true);
+    g_sleepType=SLEEP_UNTIL_START_TIME;g_evteng_event_enabled=false;
+    serviceWatchdog(true);assert(feeds==2 && (consumeWatchdogStamp().flags & WATCHDOG_ARMED));
+    for(bool *inhibit : {&g_event_canceled_by_user,&g_isMaster,&g_cloningInProgress,&g_defer_cloned_event_start,
+                         &g_event_launched_by_user_action,&g_evteng_run_event_until_canceled,&calibration_active}) {
+        ++now;*inhibit=true;g_key_timer_ran=true;serviceWatchdog(false);
+        auto rec=consumeWatchdogStamp();assert(validWatchdogStamp(rec) && !(rec.flags & WATCHDOG_ARMED));
+        *inhibit=false;
+    }
+    ++now;g_thermal_shutdown=true;g_clock_estimated=true;serviceWatchdog(true);
+    stamp=consumeWatchdogStamp();
+    assert((stamp.flags & WATCHDOG_HOT) && (stamp.flags & WATCHDOG_ESTIMATED));
+    assert(!watchdogClockRecoverable(stamp));
+    g_clock_estimated=false;g_defer_cloned_event_start=false;
+    // A stop can occur between TCB0 pulses. Do not leave a restart token
+    // live if a subsequent bus or foreground operation hangs immediately.
+    seedScheduledButton(0,false,120);
+    g_key_timer_ran=true;serviceWatchdog(false);
+    for(unsigned i=0;i<1500;i++) watchdogProgress.tick();
+    assert(watchdogProgress.stalled());
+    ++now;g_key_timer_ran=true;serviceWatchdog(false);
+    assert(!watchdogProgress.stalled());
+    suspendEvent(REASON_USER);
+    for(unsigned i=0;i<2000;i++) watchdogProgress.tick();
+    assert(!watchdogProgress.stalled() && !validWatchdogStamp(consumeWatchdogStamp()));
+    seedScheduledButton(0,false,120);rf_power_ons=0;
+    transferFault=true;serviceTransmitterFault();
+    assert(faults[HARDWARE_FAULT_I2C]==1 && !rf_power_ons);
+    keyFault=transferFault=true;serviceTransmitterFault();
+    assert(faults[HARDWARE_FAULT_I2C]==2 && rf_power_ons==1 && powered);
+    keyFault=true;serviceTransmitterFault();
+    assert(!powered && !g_evteng_event_enabled && rf_power_ons==1);
+    seedScheduledButton(0,false,160);failPower=true;
+    keyFault=true;serviceTransmitterFault();
+    assert(!powered && !g_evteng_event_enabled && rf_power_ons==1);
+    // A failed synthesizer cannot produce an active timed session on a restart.
+    assert(!launchRecoveredWindow());
+    assert(!g_evteng_event_commenced && !powered);
+    failPower=false;
+    g_thermal_shutdown=true;
+    assert(!loadedEventShouldBeEnabled() && g_thermal_start_pending && !powered);
+    g_thermal_shutdown=false;handleThermalSession();
+    assert(g_foreground_start_event && !g_thermal_start_pending);
+    assert(launchRecoveredWindow() && powered && g_evteng_on_the_air==20);
+    puts("Watchdog handoff, foreground progress, slot phase, expiry, standby and RF recovery passed.");
+}
+
 int main() {
     // Joseph's GO 1 run finished 57 seconds beyond the saved schedule.
     // Reporting must describe its outcome without mutating any runtime state.
@@ -641,6 +754,7 @@ int main() {
     assert(g_evteng_on_the_air==g_evteng_on_air_seconds);
     assert(g_evteng_event_commenced && !g_foreground_enable_transmitter);
     inject_start_tick=false;
+    testWatchdog();
     puts("Manual start: RTC tick at enable boundary preserves immediate transmit phase.");
 }
 '''
@@ -667,7 +781,7 @@ with tempfile.TemporaryDirectory(prefix='signalslinger-runtime-') as temp:
         'static bool resyncLoadedEventWindowAfterClockSet(void)',
         'void restoreStateAfterButtonWakeAuthorization(void)',
         'static void restoreEventAfterWakeAuthorization(void)',
-    ]) + function('static bool reloadLoadedEventWindowFromSavedSettings(void)') + function('static bool finishTimedEventIfExpired(time_t now)') + function('static void updateTemperatureState(float temperature)') + sleep_policy + input_policy + calibration_exit_policy + tests)
+    ]) + function('static bool reloadLoadedEventWindowFromSavedSettings(void)') + function('static bool finishTimedEventIfExpired(time_t now)') + function('static void updateTemperatureState(float temperature)') + sleep_policy + input_policy + calibration_exit_policy + recovery + tests)
     binary=Path(temp)/'runtime-test'
     subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror','-I',str(root/'SignalSlinger/include'),str(cpp),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True)

@@ -46,6 +46,8 @@ test:
     python3 ./scripts/test-session-storage.py
     python3 ./scripts/test-hardware-fault-storage.py
     python3 ./scripts/test-session-runtime.py
+    python3 ./scripts/test-key-recovery.py
+    python3 ./scripts/test-watchdog.py
     python3 ./scripts/test-serial-rx-errors.py
     python3 ./scripts/test-serial-latency.py
     python3 ./scripts/test-battery-feedback.py
@@ -152,6 +154,12 @@ avr-programmer-prereqs:
 # Probe a connected programmer and AVR without writing; entering UPDI may reset the target.
 avr-probe:
     pwsh -NoLogo -NoProfile -File ./provision-bootloader.ps1 -Backend Pymcuprog -SkipBuild -CheckProgrammer -SkipSerialValidation
+
+# Build a local test update for SerialSlinger without any bootloader programming files.
+avr-test-update-hw target:
+    node ./scripts/build-avr-bootloader.mjs
+    node ./scripts/build-avr-release.mjs --hardware "{{target}}" --application-start "0x2000"
+    python3 ./scripts/test-application-update.py "{{target}}"
 
 # Build and independently validate a complete release package for one hardware target.
 avr-release-package-hw target:

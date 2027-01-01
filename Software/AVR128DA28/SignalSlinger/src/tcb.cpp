@@ -34,6 +34,7 @@
  */
 
 #include "serial_latency.h"
+#include "watchdog_progress.h"
 #include <tcb.h>
 #include <atomic.h>
 #include "globals.h"
@@ -115,7 +116,7 @@ TCB2.INTCTRL = 1 << TCB_CAPT_bp   /* Capture or Timeout: enabled */
 | 0 << TCB_OVF_bp; /* OverFlow Interrupt: disabled */
 
 // Set TOP
-TCB2.CCMP = 0x5DC0; /* Approximate 1 ms interrupts */
+TCB2.CCMP = 0x5DC0; /* Approximately 2 ms with CLK_PER at 24 MHz divided by two. */
 
 TCB2.CTRLA = TCB_CLKSEL_DIV2_gc     /* CLK_PER */
 | 1 << TCB_ENABLE_bp   /* Enable: enabled */
@@ -240,6 +241,7 @@ ISR(TCB2_INT_vect)
 	
 	if(x & TCB_CAPT_bm)
 	{
+		watchdogProgress.tick();
 		if(g_i2c0_timeout_ticks) g_i2c0_timeout_ticks--;
 		if(g_serial_timeout_ticks) g_serial_timeout_ticks--;
 		serialbus_rx_idle_tick();
