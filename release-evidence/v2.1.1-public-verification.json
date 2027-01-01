@@ -1,0 +1,34 @@
+{
+  "capturedAt": "2027-01-01T20:09:32.485823+00:00",
+  "release": "https://github.com/OpenARDF/SignalSlinger/releases/tag/v2.1.1",
+  "tagObject": "f783a21b03be949f1bb285f507bce54fc662af08",
+  "tagCommit": "e42eb413fb083f3d4dcb8bd685b41496c199f196",
+  "stable": true,
+  "draft": false,
+  "prerelease": false,
+  "notesMatch": true,
+  "assets": {
+    "SignalSlinger-Update-v2.1.1-HW-3.4.hex": {
+      "sha256": "e042532d47eb99e735654505ca7a37249c9d2b189f43488e5aba98d5d940b135",
+      "bytes": 339777
+    },
+    "SignalSlinger-Update-v2.1.1-HW-3.5.hex": {
+      "sha256": "fb0fe153d346b88e2b552cab2cf29167c77b9beff94eba214ca4ef3060b6c6c7",
+      "bytes": 339368
+    },
+    "SignalSlinger-v2.1.1-HW-3.4-Release-Files.zip": {
+      "sha256": "ca2df63545d319867472580359db8716e2ab210113abb4d414b8cf53154f64c6",
+      "bytes": 260605
+    },
+    "SignalSlinger-v2.1.1-HW-3.5-Release-Files.zip": {
+      "sha256": "900edd0b51aa7ab73d27c8e8771c5650821d4b57858d1e44761542a6693165dd",
+      "bytes": 260315
+    }
+  },
+  "verification": [
+    "Both ZIP packages were downloaded, validated and matched the frozen main packages. Standalone update HEX files matched ZIP members.",
+    "SerialSlinger Android update code on the host fetched both hardware packages via latest and specific version and passed simulated transfers. No physical phone was used."
+  ],
+  "hardwareEvidence": "v2.1.1-hw35-readback.json",
+  "waiver": "Remaining hardware checks waived after HW 3.5 passed. See the release checklist for scope."
+}

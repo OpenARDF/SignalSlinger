@@ -43,8 +43,9 @@
 #include "tcb.h"
 #include "globals.h"
 
-static const uint8_t TX_POWER_ON_INIT_RETRY_COUNT = 10;
-static const uint8_t TX_CONTROL_RETRY_COUNT = 5;
+// Each Si5351 transfer already makes four attempts. Bound the outer restart too.
+static const uint8_t TX_POWER_ON_INIT_RETRY_COUNT = 2;
+static volatile bool g_tx_key_fault = false;
 static const uint16_t TX_POWER_SETTLE_DELAY_MS = 100;
 
 static volatile bool g_tx_initialized = false;
@@ -82,65 +83,25 @@ static_assert(RF_CALIBRATION_MIN_FREQUENCY_HZ == SI5351_CLKOUT_MIN_FREQ,
 static_assert(RF_CALIBRATION_MAX_FREQUENCY_HZ == SI5351_CLKOUT_MAX_FREQ,
 	          "RF calibration maximum must match the Si5351 library");
 
-/**
- * Initialize the transmitter using the currently stored frequency.
- *
- * @param leave_clock_off true to leave the output clock disabled after setup.
- * @return true on success, false on failure.
- */
-bool init_transmitter(bool leave_clock_off);
+// Only publish initialized state after the entire clock plan has succeeded.
+static bool init_transmitter(void);
 
-/**
- * Initialize the transmitter after first updating the stored working frequency.
- *
- * @param freq Frequency to remember and program.
- * @param leave_clock_off true to leave the output clock disabled after setup.
- * @return true on success, false on failure.
- */
-bool init_transmitter(Frequency_Hz freq, bool leave_clock_off);
+static bool validTxFrequency(Frequency_Hz frequency)
+{
+	return frequency > TX_MINIMUM_FREQUENCY && frequency < TX_MAXIMUM_FREQUENCY;
+}
 
-/**
- * Shut down the transmitter and its associated clock generator communications.
- */
-void shutdown_transmitter(void);
-
-/**
- * Power the transmitter back on and restart Si5351 communications.
- */
-void restart_transmitter(void);
-
-/*
- * This function sets the VFO frequency (CLK0 of the Si5351) based on the intended frequency passed in by the parameter (freq),
- * and the VFO configuration in effect. The VFO  frequency might be above or below the intended  frequency, depending on the VFO
- * configuration setting in effect for the radio band of the frequency.
- * Update the oscillator with a new transmit frequency.  The caller
- * may request that the clock remain disabled after programming.
- */
+// Cache requests while powered down. Calibration has its own frequency limits.
 bool txSetFrequency(Frequency_Hz *freq, bool leaveClockOff)
 {
-	bool err = true;
-
-	if(!freq)
-		return (err);
-
-	if(!g_tx_initialized)
-	{
-		g_80m_frequency = *freq;
-		g_calibration_carrier_active = false;
-		return false;
-	}
-
-	if((*freq < TX_MAXIMUM_FREQUENCY) && (*freq > TX_MINIMUM_FREQUENCY)) /* 80m */
-	{
-		if(!si5351_set_freq(*freq, TX_CLOCK_HF_0, leaveClockOff))
-		{
-			g_80m_frequency = *freq;
-			g_calibration_carrier_active = false;
-			err = false;
-		}
-	}
-
-	return (err);
+	if(!freq) return true;
+	// When powered down, remember even an invalid request so bring-up fails
+	// instead of silently reusing the previous frequency.
+	if(g_tx_initialized && (!validTxFrequency(*freq) || si5351_set_freq(*freq, TX_CLOCK_HF_0, leaveClockOff)))
+		return true;
+	g_80m_frequency = *freq;
+	g_calibration_carrier_active = false;
+	return false;
 }
 
 bool txSetCalibrationFrequency(Frequency_Hz frequency)
@@ -354,7 +315,10 @@ bool getDisableTransmissions(void)
  */
 bool powerToTransmitter(bool state)
 {
-	if(state && transmitterThermallyBlocked()) state = false;
+	if(state && (transmitterThermallyBlocked() || g_tx_key_fault)) state = false;
+	// Prevent a keying interrupt from sharing the bus with rail initialization.
+	g_tx_initialized = false;
+	g_transmitter_keyed = false;
 	bool success = true;
 
 	/* BAT X 2 disables the internal RF chain but still uses the external-control
@@ -371,8 +335,6 @@ bool powerToTransmitter(bool state)
 #endif
 		setFETDriverLoadSwitch(OFF, TRANSMITTER);
 		setSignalGeneratorEnable(OFF, TRANSMITTER);
-		g_tx_initialized = false;
-		g_transmitter_keyed = false;
 		g_calibration_carrier_active = false;
 		g_calibration_restore_valid = false;
 	}
@@ -390,7 +352,8 @@ bool powerToTransmitter(bool state)
 		if(g_enable_boost_regulator)
 			setBoostEnable(state);
 #endif
-		setFETDriverLoadSwitch(state, TRANSMITTER);
+		// Never energize the driver while the synthesizer is in an unknown state.
+		setFETDriverLoadSwitch(OFF, TRANSMITTER);
 
 		if(state)
 		{
@@ -399,22 +362,23 @@ bool powerToTransmitter(bool state)
 			util_delay_ms(0);
 			while(util_delay_ms(TX_POWER_SETTLE_DELAY_MS))
 				;
-			while(tries && !init_transmitter(g_80m_frequency, true))
+			while(tries && !init_transmitter())
 			{
 				--tries;
 			}
 
 			if(!tries)
 			{
+				powerToTransmitter(OFF);
 				success = false;
 			}
-
-			si5351_start_comms();
+			else
+			{
+				g_tx_initialized = true;
+			}
 		}
 		else
 		{
-			g_tx_initialized = false;
-			g_transmitter_keyed = false;
 			g_calibration_carrier_active = false;
 			g_calibration_restore_valid = false;
 		}
@@ -423,63 +387,44 @@ bool powerToTransmitter(bool state)
 	return (success);
 }
 
-/**
- * Key or unkey the transmitter output stage.
- *
- * The function retries clock-enable operations and will restart the transmitter
- * path if the Si5351 command does not succeed on the first attempt.
- *
- * @param on true to key the transmitter, false to unkey it.
- * @return true when the transmitter ends in the keyed state.
+/** Claim a failed transition before the foreground attempts recovery.
+ * The failed path has already disabled keying, so no second fault can
+ * occur until the synthesizer has been initialized again.
  */
+bool takeTxKeyFault(void)
+{
+	if(!g_tx_key_fault) return false;
+	g_tx_key_fault = false;
+	return true;
+}
+
+bool txKeyFaultPending(void)
+{
+	return g_tx_key_fault;
+}
+
+/** Called from both TCB0 and RTC interrupts. Never wait for a timer ISR here. */
 bool keyTransmitter(bool on)
 {
 	SERIAL_LATENCY_SCOPE(LAT_KEY);
+	if(!g_tx_initialized || g_tx_key_fault) return false;
 	if(on && transmitterThermallyBlocked()) on = false;
-	if(g_tx_initialized)
+	if(on == g_transmitter_keyed) return on;
+
+	if(!si5351_clock_enable(TX_CLOCK_HF_0, on ? SI5351_CLK_ENABLED : SI5351_CLK_DISABLED))
 	{
-		int tries = TX_CONTROL_RETRY_COUNT;
-
-		if(on)
-		{
-			if(!g_transmitter_keyed)
-			{
-				fet_driver(ON);
-				while(--tries && !si5351_clock_enable(TX_CLOCK_HF_0, SI5351_CLK_ENABLED))
-				{
-					shutdown_transmitter();
-					restart_transmitter();
-				}
-
-				if(tries)
-				{
-					g_transmitter_keyed = true;
-				}
-			}
-		}
-		else
-		{
-			if(g_transmitter_keyed)
-			{
-				while(--tries && !si5351_clock_enable(TX_CLOCK_HF_0, SI5351_CLK_DISABLED))
-				{
-					shutdown_transmitter();
-					restart_transmitter();
-				}
-
-				if(tries)
-				{
-					g_transmitter_keyed = false;
-				}
-			}
-		}
-	}
-	else
-	{
+		// Even an unsuccessful unkey must interrupt RF without another bus transaction.
+		fet_driver(OFF);
+		g_tx_initialized = false;
 		g_transmitter_keyed = false;
+		g_tx_key_fault = true;
+		return false;
 	}
-
-	return (g_transmitter_keyed);
+	// Delay the initial rail enable until the clock is known. Keep the rail
+	// stable between normal Morse elements and cut it on any transfer failure.
+	if(on) fet_driver(ON);
+	g_transmitter_keyed = on;
+	return on;
 }
 
 bool txIsKeyed(void)
@@ -492,91 +437,14 @@ bool txIsInitialized(void)
 	return g_tx_initialized;
 }
 
-/**
- * Shut down the transmitter and its associated clock generator communications.
+/** Program the normal frequency unkeyed. txSetFrequency caches requests
+ * while uninitialized, so use the synthesizer directly during bring-up.
  */
-void shutdown_transmitter(void)
+static bool init_transmitter(void)
 {
-	si5351_shutdown_comms();
-	powerToTransmitter(OFF);
-}
-
-/**
- * Power the transmitter back on and restart Si5351 communications.
- */
-void restart_transmitter(void)
-{
-	powerToTransmitter(ON);
-	si5351_start_comms();
-}
-
-/**
- * Initialize the transmitter after first updating the stored working frequency.
- *
- * @param freq Frequency to remember and program.
- * @param leave_clock_off true to leave the output clock disabled after setup.
- * @return true on success, false on failure.
- */
-bool init_transmitter(Frequency_Hz freq, bool leave_clock_off)
-{
-	g_80m_frequency = freq;
-	return init_transmitter(leave_clock_off);
-}
-
-/**
- * Initialize the transmitter using the currently stored frequency.
- *
- * This programs the Si5351, configures its drive strength, and ensures the
- * selected transmit frequency is pushed into the active output path.
- *
- * @param leave_clock_off true to leave the output clock disabled after setup.
- * @return true on success, false on failure.
- */
-bool init_transmitter(bool leave_clock_off)
-{
-	int tries = TX_CONTROL_RETRY_COUNT;
-
-	while(--tries && si5351_init(SI5351_CRYSTAL_LOAD_6PF, 0))
-		; /* Initialize SI5351 */
-
-	if(!tries) // SI5351 initialization failed
-	{
-		return false;
-	}
-
-	tries = TX_CONTROL_RETRY_COUNT;
-
-	while(--tries && !si5351_drive_strength(TX_CLOCK_HF_0, SI5351_DRIVE_2MA))
-		; /* Initialize SI5351 */
-
-	if(!tries) // SI5351 drive strength failed
-	{
-		return false;
-	}
-
-	tries = TX_CONTROL_RETRY_COUNT;
-
-	while(--tries && !si5351_clock_enable(TX_CLOCK_HF_0, SI5351_CLK_DISABLED))
-		; /* Initialize SI5351 */
-
-	if(!tries) // SI5351 drive strength failed
-	{
-		return false;
-	}
-	else
-	{
-		g_tx_initialized = true;
-	}
-
-	tries = TX_CONTROL_RETRY_COUNT;
-
-	while(--tries && (txSetFrequency((Frequency_Hz *)&g_80m_frequency, leave_clock_off)))
-		; /* Initialize SI5351 */
-
-	if(!tries) // SI5351 drive strength failed
-	{
-		return false;
-	}
-
-	return true;
+	return validTxFrequency(g_80m_frequency) &&
+	       !si5351_init(SI5351_CRYSTAL_LOAD_6PF, 0) &&
+	       si5351_drive_strength(TX_CLOCK_HF_0, SI5351_DRIVE_2MA) &&
+	       si5351_clock_enable(TX_CLOCK_HF_0, SI5351_CLK_DISABLED) &&
+	       !si5351_set_freq(g_80m_frequency, TX_CLOCK_HF_0, true);
 }

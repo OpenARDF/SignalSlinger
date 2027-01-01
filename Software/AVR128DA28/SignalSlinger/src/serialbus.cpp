@@ -409,7 +409,8 @@ bool serialbus_send_text(char *text)
 	if(text && strcmp(text, TEXT_TX_NOT_RESPONDING_TXT) == 0)
 	{
 		time_t now = time(NULL);
-		recordHardwareFault(HARDWARE_FAULT_TRANSMITTER, (uint32_t)now, now > MINIMUM_VALID_EPOCH);
+		bool valid = now > MINIMUM_VALID_EPOCH;
+		recordHardwareFault(HARDWARE_FAULT_TRANSMITTER, valid ? (uint32_t)now : 0, valid);
 	}
 
 	if(g_serialbus_disabled)
