@@ -106,8 +106,22 @@ The seven slot starts are `0x0A0`, `0x0BE`, `0x0DC`, `0x0FA`, `0x118`,
 
 ## Hardware-fault region
 
-The hardware-fault log contains eight rotating slots. A fault is retained across
-reset until the user clears the history with `HWF C`. Each slot occupies 10 bytes:
+The hardware-fault log has eight fixed slots indexed by code minus one.
+Each 10-byte slot keeps the first detection until the user clears the history
+with `HWF C`. A condition that remains active can be detected again immediately.
+The clock checkpoint uses retained SRAM and consumes no EEPROM.
+
+| Code | First detection |
+| ---: | --- |
+| 1 | RTC failed its startup test |
+| 2 | Transmitter failed to respond |
+| 3 | Confirmed watchdog reset |
+| 4 | Si5351 I²C read or write exhausted its retries |
+| 5 | Foreground stall inferred at startup with the released BL0.13 |
+
+Codes 6 through 8 remain available. The record format and offsets are unchanged.
+BL0.13 clears the reset cause. Code 5 records evidence of a stall even if the
+clock checkpoint could not be used. See [watchdog recovery](WATCHDOG_RECOVERY.md).
 
 | Record offset | Size | Type | Stored value |
 | ---: | ---: | --- | --- |

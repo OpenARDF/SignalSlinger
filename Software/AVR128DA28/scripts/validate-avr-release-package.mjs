@@ -24,10 +24,13 @@ function fail(message) {
 
 function parseArguments(argv) {
   let packageDirectory = null;
+  let testUpdate = false;
   for (let index = 0; index < argv.length; index += 1) {
     if (argv[index] === "--package-dir") {
       packageDirectory = resolve(argv[index + 1]);
       index += 1;
+    } else if (argv[index] === "--test-update") {
+      testUpdate = true;
     } else {
       fail(`unknown argument: ${argv[index]}`);
     }
@@ -38,7 +41,7 @@ function parseArguments(argv) {
   if (!existsSync(packageDirectory) || !statSync(packageDirectory).isDirectory()) {
     fail(`package directory does not exist: ${packageDirectory}`);
   }
-  return packageDirectory;
+  return { packageDirectory, testUpdate };
 }
 
 function oneMatch(directory, pattern, description) {
@@ -128,7 +131,7 @@ function zipEntries(zipPath) {
 }
 
 function main() {
-  const packageDirectory = parseArguments(process.argv.slice(2));
+  const { packageDirectory, testUpdate } = parseArguments(process.argv.slice(2));
   const releaseInfoName = oneMatch(
     packageDirectory,
     /^SignalSlinger-Release-Info-.*\.json$/u,
@@ -155,7 +158,8 @@ function main() {
     fail(`unexpected product: ${releaseInfo.product}`);
   }
   const version = requiredString(releaseInfo, "version");
-  if (!/^\d+\.\d+\.\d+$/u.test(version) || Number(version.split(".")[0]) < 2) {
+  const versionPattern = testUpdate ? /^\d+\.\d+\.\d+[a-z]+$/u : /^\d+\.\d+\.\d+$/u;
+  if (!versionPattern.test(version) || Number(version.split(".")[0]) < 2) {
     fail(`invalid bootloader-capable release version: ${version}`);
   }
   const board = requiredString(releaseInfo, "board");
@@ -177,7 +181,7 @@ function main() {
   const appStart = hexAddress(requiredString(serial, "appStartAddress"), "appStartAddress");
   const pageBytes = requiredInteger(serial, "pageBytes");
   const flashBytes = requiredInteger(serial, "flashBytes");
-  const bootSectionPages = requiredInteger(workshop, "bootSectionPages");
+  const bootSectionPages = testUpdate ? 16 : requiredInteger(workshop, "bootSectionPages");
   if (
     appStart !== 0x2000
     || pageBytes !== 512
@@ -192,9 +196,10 @@ function main() {
     || requiredString(serial, "appInfoCommand") !== "INF"
     || requiredString(serial, "appUpdateCommand") !== "UPD"
     || requiredString(serial, "bootloaderEntryCommand") !== "U"
-    || hexAddress(requiredString(workshop, "fuseBootSize"), "fuseBootSize")
-      !== bootSectionPages
-    || hexAddress(requiredString(workshop, "fuseCodeSize"), "fuseCodeSize") !== 0
+    || (!testUpdate && (
+      hexAddress(requiredString(workshop, "fuseBootSize"), "fuseBootSize") !== bootSectionPages
+      || hexAddress(requiredString(workshop, "fuseCodeSize"), "fuseCodeSize") !== 0
+    ))
   ) {
     fail("release protocol or fuse metadata does not match the qualified profile");
   }
@@ -211,7 +216,7 @@ function main() {
     }
   }
 
-  if (!Array.isArray(releaseInfo.files) || releaseInfo.files.length < 6) {
+  if (!Array.isArray(releaseInfo.files) || (testUpdate ? releaseInfo.files.length !== 1 : releaseInfo.files.length < 6)) {
     fail("release info does not contain the expected file manifest");
   }
   for (const entry of releaseInfo.files) {
@@ -254,18 +259,33 @@ function main() {
   }
 
   const updateName = requiredString(releaseInfo.update, "fileName");
-  const firstInstallName = requiredString(releaseInfo.firstInstall, "fileName");
-  const bootloaderName = requiredString(workshop, "setupHelperFileName");
   const updateImage = parseIntelHex(join(packageDirectory, updateName));
-  const firstInstallImage = parseIntelHex(join(packageDirectory, firstInstallName));
-  const bootloaderImage = parseIntelHex(join(packageDirectory, bootloaderName));
   const updateSummary = summarizeHex(updateImage);
-  const firstInstallSummary = summarizeHex(firstInstallImage);
-  const bootloaderSummary = summarizeHex(bootloaderImage);
 
   if (updateSummary.first !== appStart || updateSummary.last >= flashBytes) {
     fail("update image is outside the application flash range");
   }
+  if (requiredInteger(releaseInfo.update, "bytesInImage") !== updateSummary.count) {
+    fail("update byte count does not match release info");
+  }
+  // Explicit test archives must contain one verified, relocated application.
+  // The normal release path still requires all workshop assets and fuse checks.
+  if (testUpdate) {
+    const [only] = releaseInfo.files;
+    if (workshop || releaseInfo.firstInstall || only.kind !== "update" ||
+        only.fileName !== updateName || !updateName.endsWith(`-${board}.hex`) ||
+        hexAddress(requiredString(releaseInfo.update, "startAddress"), "startAddress") !== appStart) {
+      fail("test update must contain only the matching application image");
+    }
+    process.stdout.write(`PASS test update: SignalSlinger ${version} ${board} (${updateSummary.count} bytes)\n`);
+    return;
+  }
+  const firstInstallName = requiredString(releaseInfo.firstInstall, "fileName");
+  const bootloaderName = requiredString(workshop, "setupHelperFileName");
+  const firstInstallImage = parseIntelHex(join(packageDirectory, firstInstallName));
+  const bootloaderImage = parseIntelHex(join(packageDirectory, bootloaderName));
+  const firstInstallSummary = summarizeHex(firstInstallImage);
+  const bootloaderSummary = summarizeHex(bootloaderImage);
   if (bootloaderSummary.first !== 0 || bootloaderSummary.last >= appStart) {
     fail("bootloader helper is outside the boot section");
   }
@@ -277,9 +297,6 @@ function main() {
     mergeHexImages(bootloaderImage, updateImage),
     "first-install image",
   );
-  if (requiredInteger(releaseInfo.update, "bytesInImage") !== updateSummary.count) {
-    fail("update byte count does not match release info");
-  }
   if (
     requiredInteger(releaseInfo.firstInstall, "bytesInImage")
     !== firstInstallSummary.count
