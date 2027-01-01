@@ -1,0 +1,169 @@
+{
+  "release": "v2.1.1",
+  "previousRelease": "v2.1.0",
+  "repository": "OpenARDF/SignalSlinger",
+  "channel": "stable",
+  "sourceCommit": "e42eb413fb083f3d4dcb8bd685b41496c199f196",
+  "firmwareVersion": "2.1.1",
+  "releaseNotesFile": "Software/AVR128DA28/release-notes/v2.1.1.md",
+  "hardwareTargets": [
+    "HW-3.4",
+    "HW-3.5"
+  ],
+  "items": [
+    {
+      "id": "branch-announced",
+      "description": "Confirm the current branch and announce it to the user before making changes.",
+      "status": "done",
+      "evidence": "Announced codex/watchdog-recovery and verified Development1 at a0542bb before release preparation."
+    },
+    {
+      "id": "working-tree-reviewed",
+      "description": "Confirm the working tree is clean or existing changes are intentionally excluded from release work.",
+      "status": "done",
+      "evidence": "Reviewed the firmware topic and 27 staged files. No bootloader changes, KiCad changes, test builds, serial logs or device identifiers were staged."
+    },
+    {
+      "id": "release-version-incremented",
+      "description": "Advance the firmware by the permitted patch or explicitly requested minor step and confirm the candidate tag does not already exist.",
+      "status": "done",
+      "evidence": "Guarded release-version-prepare 2.1.1 stable accepted the next patch after v2.1.0. Candidate tag absent."
+    },
+    {
+      "id": "release-tags-reconciled",
+      "description": "Confirm local semantic release tags match origin without moving any published tag.",
+      "status": "done",
+      "evidence": "Fetched origin with pruning and tags. release-state-check confirmed matching local and remote semantic tags and no v2.1.1 collision."
+    },
+    {
+      "id": "firmware-version-readme",
+      "description": "Confirm the intended firmware version in SignalSlinger/defs.h and matching repo-root README asset references.",
+      "status": "done",
+      "evidence": "SW_REVISION 2.1.1 matches the HW-3.4 and HW-3.5 filenames in README.md. Version consistency passed."
+    },
+    {
+      "id": "release-channel",
+      "description": "Decide the release channel for main or Development1.",
+      "status": "done",
+      "evidence": "Stable release from main, approved for Android distribution with BL0.13 unchanged."
+    },
+    {
+      "id": "source-commit-frozen",
+      "description": "Freeze and record the exact clean source commit used for release builds.",
+      "status": "done",
+      "evidence": "PR #39 merged at 911a58f43a989cc0133266e481e1f26e507d576d. PR #40 promoted the identical tested tree to e42eb413fb083f3d4dcb8bd685b41496c199f196."
+    },
+    {
+      "id": "clean-release-worktree",
+      "description": "Prepare release integration in a clean worktree so unrelated local changes cannot enter the release.",
+      "status": "done",
+      "evidence": "Verified the integration rehearsal tree 8d22f72a735057d286bcb25749aaa8e09bc86936 matched PR #40 exactly, then fast-forwarded the temporary clean main worktree. Local checklist excluded from tagged files."
+    },
+    {
+      "id": "full-repository-check",
+      "description": "Run just check and just secrets at the frozen source commit.",
+      "status": "done",
+      "evidence": "Development1 collector preflight and full release preflights on the candidate and main passed. All 13 builds in the main preflight reported zero warnings. Secret scans found no leaks."
+    },
+    {
+      "id": "deterministic-avr-builds",
+      "description": "Run the normal, relocated, and bootloader repeatability checks with pinned tools and zero warnings.",
+      "status": "done",
+      "evidence": "Both normal and relocated HW 3.4 and 3.5 builds and BL0.13 passed byte repeatability with zero warnings. Both ZIP builds matched on all ten files."
+    },
+    {
+      "id": "artifact-manifest",
+      "description": "Generate both hardware-specific release packages, manifests, checksums, READMEs, and ZIP archives.",
+      "status": "done",
+      "evidence": "Both main manifests were clean with reference-version-match. Application HEX SHA-256 e042532d47eb99e735654505ca7a37249c9d2b189f43488e5aba98d5d940b135 (HW 3.4), fb0fe153d346b88e2b552cab2cf29167c77b9beff94eba214ca4ef3060b6c6c7 (HW 3.5). Both match the candidate, including the live-tested HW 3.5 application."
+    },
+    {
+      "id": "package-validation",
+      "description": "Independently validate package contents, hashes, ZIP members, and flash geometry.",
+      "status": "done",
+      "evidence": "Two identical builds of all ten files per target passed package validation on main. BL0.13 unchanged from v2.1.0. ZIP SHA-256 ca2df63545d319867472580359db8716e2ab210113abb4d414b8cf53154f64c6 (HW 3.4), 900edd0b51aa7ab73d27c8e8771c5650821d4b57858d1e44761542a6693165dd (HW 3.5)."
+    },
+    {
+      "id": "hardware-checklist",
+      "description": "Complete representative hardware programming, update, recovery, and version-report checks.",
+      "status": "skipped",
+      "evidence": "",
+      "skipReason": "Charles authorized publication with BL0.13 after HW 3.5 passed, waiving the remaining 2.1.1 hardware checks including physical interrupted-update recovery, rollback programming and further HW 3.4 work. HW 3.5 completed a serial update to the 2.1.1 application with CRC on all 236 pages. Diagnostic 2.1.0h on HW 3.5 passed real timed, idle, repeated, canceled, expired and blocked-interrupt reset cases and injected communication failures. HW 3.4 was bench tested through 2.1.0g.",
+      "skipRequestedBy": "Charles Scharlau"
+    },
+    {
+      "id": "live-version-report",
+      "description": "Install each hardware build on a representative unit and capture its INF version report.",
+      "status": "skipped",
+      "evidence": "",
+      "skipReason": "Live HW 3.5 INF reported sw=2.1.1 hw=3.5 app=0x2000 baud=115200 and bl=BL0.13 proto=1. All 15 setting groups matched, clock synchronized, driver stopped. Charles waived the remaining HW 3.4 live 2.1.1 INF check after HW 3.5 passed. HW 3.4 last verified live version was 2.1.0g.",
+      "skipRequestedBy": "Charles Scharlau"
+    },
+    {
+      "id": "rollback-package",
+      "description": "Select and verify the prior release package and documented recovery path.",
+      "status": "done",
+      "evidence": "All four v2.1.0 assets downloaded and matched GitHub SHA-256. Both ZIPs passed validation and their application images matched the standalone files. Recovery Update can load the matching prior package."
+    },
+    {
+      "id": "release-notes-user-visible",
+      "description": "Document the salient user-observable changes since the previous release in the checked release-notes file.",
+      "status": "done",
+      "evidence": "Reviewed rejoining timed slots, estimated clock advice, fault reporting, calibration, update process, four assets and changelog. Release notes check passed."
+    },
+    {
+      "id": "release-notes-reliability",
+      "description": "Document significant stability and reliability improvements since the previous release in the checked release-notes file.",
+      "status": "done",
+      "evidence": "Reviewed safe cutoff, bounded restart, clock checks, serial recovery and temperature sampling. Release notes check passed."
+    },
+    {
+      "id": "collector-commit-policy",
+      "description": "Confirm the release topic was returned to Development1 through the collector preflight before promotion.",
+      "status": "done",
+      "evidence": "Topic route check passed. Reviewed PR #39 returned the topic to Development1 via merge commit. Separate clean Development1 collector-preflight passed before promotion."
+    },
+    {
+      "id": "integration-approved",
+      "description": "Obtain explicit approval to integrate the release candidate into main.",
+      "status": "done",
+      "evidence": "Charles requested a stable SignalSlinger 2.1.1 release for SerialSlinger on Android and confirmed publication with BL0.13 following HW 3.5 success."
+    },
+    {
+      "id": "release-branch-verified",
+      "description": "Re-run release-preflight from the clean integrated main commit.",
+      "status": "done",
+      "evidence": "Live origin/main matched e42eb413fb083f3d4dcb8bd685b41496c199f196 with no pending release source changes. Development1 and main trees matched."
+    },
+    {
+      "id": "release-approved",
+      "description": "Obtain explicit approval for the release tag and GitHub publication.",
+      "status": "done",
+      "evidence": "Charles authorized publication of 2.1.1 with BL0.13 after a successful HW 3.5 test. Test completed."
+    },
+    {
+      "id": "annotated-tag",
+      "description": "Create and push an annotated release tag at the verified commit.",
+      "status": "done",
+      "evidence": "Annotated tag v2.1.1, object f783a21b03be949f1bb285f507bce54fc662af08 points to e42eb413fb083f3d4dcb8bd685b41496c199f196. Verified both object IDs on origin."
+    },
+    {
+      "id": "github-release-created",
+      "description": "Create the GitHub release using --notes-file with the checked release notes and the requested prerelease or normal release channel.",
+      "status": "done",
+      "evidence": "Published the stable latest release https://github.com/OpenARDF/SignalSlinger/releases/tag/v2.1.1 using the checked release notes file."
+    },
+    {
+      "id": "hardware-assets-uploaded",
+      "description": "Upload both hardware assets to the release.",
+      "status": "done",
+      "evidence": "GitHub returned exactly four assets. Each HW 3.4 and 3.5 standalone HEX matched the application inside its corresponding release ZIP."
+    },
+    {
+      "id": "remote-release-verified",
+      "description": "Verify the remote release body matches the checked notes file, both required change sections remain present, all assets are downloadable, and branch README targets are correct.",
+      "status": "done",
+      "evidence": "All GitHub asset digests matched fresh downloads and frozen builds. Both packages validated, release notes matched exactly, and main and Development1 named both correct files. Android updater code downloaded both targets via Latest Version and Specific Version, verified hashes and passed simulated serial transfers."
+    }
+  ]
+}
