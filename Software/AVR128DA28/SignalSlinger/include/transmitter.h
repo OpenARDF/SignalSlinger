@@ -74,9 +74,12 @@ typedef int16_t Attenuation;
 /**
  * Indicates whether the transmitter hardware has been configured.
  */
- bool txIsInitialized(void);
-/** Last confirmed synthesizer key state; not an RF measurement. */
+bool txIsInitialized(void);
+/** Logical key state. A failed transition forces this false and cuts the driver. */
 bool txIsKeyed(void);
+/** Pending key faults inhibit RF until the main loop owns the recovery. */
+bool txKeyFaultPending(void);
+bool takeTxKeyFault(void);
 
 /**
  * Program a new transmit frequency into the active clock generator.

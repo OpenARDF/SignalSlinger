@@ -50,6 +50,9 @@
 #include "thermal_shutdown.h"
 #include "session_history.h"
 #include "hardware_fault_history.h"
+#include <avr/pgmspace.h>
+#include "watchdog_progress.h"
+#include "watchdog_recovery.h"
 #include "rtc.h"
 #include "rstctrl.h"
 
@@ -71,14 +74,41 @@
  * Local Typedefs
  ************************************************************************/
 
-/* Select how watchdog-related resets should be handled. */
-typedef enum
+// Do not accumulate error across successive resets without a clock sync.
+static bool g_clock_estimated = false;
+static volatile bool g_key_timer_ran = false;
+// The application startup code leaves .noinit intact. The bootloader's
+// .data and .bss must also stay below this region on both hardware targets.
+static volatile uint8_t watchdog_bytes[sizeof(WatchdogStamp)] __attribute__((section(".noinit")));
+
+volatile WatchdogProgress watchdogProgress __attribute__((section(".noinit")));
+
+// Save the released bootloader's registers before .init4 copies .data using
+// r16 and r17. The three stores fall through without changing any register.
+extern "C" {
+volatile uint8_t legacyEntry[3] __attribute__((section(".noinit"), used));
+}
+asm(".pushsection .init3,\"ax\",@progbits\n"
+    "sts legacyEntry, r15\n"
+    "sts legacyEntry+1, r16\n"
+    "sts legacyEntry+2, r17\n"
+    ".popsection\n");
+
+// Only the published 2718-byte BL0.13 has been verified to preserve these
+// registers. Refuse a differently compiled or unreadable boot section.
+static bool legacyBootImageMatches()
 {
-	WD_SW_RESETS,
-	WD_HW_RESETS,
-	WD_FORCE_RESET,
-	WD_DISABLE
-} WDReset;
+	uint16_t crc = 0xffff;
+	for(uint16_t i = 0; i < 2718; ++i)
+		crc = checksumByte(crc, pgm_read_byte_near(i));
+	return crc == 0x5ED9 && pgm_read_word_near(0x490) == 0x80F0 &&
+	       pgm_read_word_near(0x4F4) == 0x7023 && pgm_read_word_near(0x4F6) == 0x2EF2;
+}
+
+static inline void refreshHardwareWatchdog()
+{
+	__asm__ __volatile__("wdr" ::: "memory");
+}
 
 /* Record what caused the device to wake or start running. */
 typedef enum
@@ -203,6 +233,7 @@ static inline void atomic_set_system_time(time_t epoch, bool reset_rtc)
 	if(reset_rtc)
 	{
 		RTC_zero();
+		g_clock_estimated = false;
 	}
 	set_system_time(epoch);
 	EXIT_CRITICAL(main_set_system_time);
@@ -287,7 +318,9 @@ static volatile uint8_t g_long_button_hold_intent = BUTTON_HOLD_DEFAULT;
 #define NUMBER_OF_POLLED_ADC_CHANNELS 3
 #define ADC_CONVERSION_TIMEOUT_TICKS 10
 static ADC_Active_Channel_t g_adcChannelOrder[NUMBER_OF_POLLED_ADC_CHANNELS] = {ADCInternalBatteryVoltage, ADCExternalBatteryVoltage, ADCTemperature};
-static volatile uint16_t g_adcCountdownCount[NUMBER_OF_POLLED_ADC_CHANNELS] = {2000, 2000, 4000};
+// Use the normal temperature interval from startup. At 300 Hz the old
+// 4000-tick delay could exhaust the ten-second freshness limit mid-slot.
+static volatile uint16_t g_adcCountdownCount[NUMBER_OF_POLLED_ADC_CHANNELS] = {2000, 2000, TIMER2_0_5HZ};
 static volatile uint16_t g_lastConversionResult[NUMBER_OF_POLLED_ADC_CHANNELS] = {0, 0, 0};
 static ExternalBatteryFeedback g_external_battery_feedback;
 
@@ -522,6 +555,16 @@ static void handleLongButtonPress(void);
 static bool savedScheduleCanLimitManualRun(void);
 static void configGreenLEDForCurrentState(bool internal_bat_error, float external_voltage);
 #include "session_runtime.h"
+#include "recovery_runtime.h"
+
+// Never carry a stall indication through a deliberate reboot or update.
+static void resetWithoutRecovery()
+{
+	DISABLE_INTERRUPTS();
+	invalidateWatchdogStamp();
+	RSTCTRL_reset();
+}
+
 #include "ui_bench.h"
 static void reviveLedActivityForCurrentState(void);
 
@@ -627,6 +670,7 @@ ISR(TCB0_INT_vect)
 	}
 
 	uint8_t x = TCB0.INTFLAGS;
+	g_key_timer_ran = true;
 
 	if(x & TCB_CAPT_bm)
 	{
@@ -945,7 +989,7 @@ ISR(TCB0_INT_vect)
 				}
 
 				keyTransmitter(key);
-				LEDS.setRed(key);
+				LEDS.setRed(key && !txKeyFaultPending());
 			}
 			else if(g_evteng_on_the_air < 0)
 			{
@@ -1073,7 +1117,7 @@ ISR(TCB0_INT_vect)
 
 						if(g_enunciator == LED_AND_RF)
 							keyTransmitter(key);
-						LEDS.setRed(key);
+						LEDS.setRed(key && !txKeyFaultPending());
 						codeInc = g_evteng_code_throttle;
 					}
 				}
@@ -1081,7 +1125,7 @@ ISR(TCB0_INT_vect)
 				{
 					if(g_enunciator == LED_AND_RF)
 						keyTransmitter(key);
-					LEDS.setRed(key);
+					LEDS.setRed(key && !txKeyFaultPending());
 					codeInc = g_evteng_code_throttle;
 				}
 			}
@@ -1305,8 +1349,19 @@ int main(void)
 	bool startup_should_behave_as_poweroff = false;
 	bool bootloader_power_button_held = false;
 
+	// BL0.13 clears all reset flags. RAM alone is never evidence of a WDT reset.
+	uint8_t reset_flags = RSTCTRL_get_reset_cause();
+	RSTCTRL_clear_reset_cause();
+	bool stalled = watchdogProgress.stalled();
+	WatchdogStamp previous = consumeWatchdogStamp();
 	atmel_start_init();
 	bootloaderHandoffCaptureInfo();
+	bool legacy_stall = legacyStallHandoff(reset_flags, GPR.GPR0, g_bootloader_protocol,
+	                                      g_bootloader_version_major, g_bootloader_version_minor,
+	                                      legacyEntry[0], legacyEntry[1] | ((uint16_t)legacyEntry[2] << 8),
+	                                      stalled) && legacyBootImageMatches();
+	bool watchdog_reset = legacy_stall || (reset_flags == RSTCTRL_WDRF_bm && !bootloaderHandoffInfoAvailable());
+	bool restore_clock = watchdog_reset && watchdogClockRecoverable(previous);
 	bootloader_power_button_held = bootloaderHandoffReportedPowerButtonHeld();
 	configureSwitchInterruptForAwake();
 	serialbus_init(SB_BAUD, SERIALBUS_USART);
@@ -1323,6 +1378,8 @@ int main(void)
 
 	g_ee_mgr.readNonVols();
 	restoreSessionHistory();
+	// Retain the five-degree clearing margin if the unit was cooling at reset.
+	if(restore_clock && (previous.flags & WATCHDOG_HOT)) g_thermal_shutdown = true;
 	sampleTemperatureNow();
 	/* Rebuild the currently loaded event window from the saved settings. */
 	reloadLoadedEventWindowFromSavedSettings();
@@ -1338,6 +1395,8 @@ int main(void)
 	}
 
 	RTC_set_calibration(g_clock_calibration);
+	// Start counting again before the 2.5 second settling delay and RTC test.
+	if(restore_clock) atomic_set_system_time(watchdogEpoch(previous, legacy_stall), false);
 
 	if(g_foreground_check_for_long_wakeup_press)
 	{
@@ -1351,10 +1410,11 @@ int main(void)
 		serviceColdStartButtonDuringStartup(&buttonHeldClosed);
 	} /* Avoid possible race conditions with peripheral devices powering up */
 
-	reportSettings();
+	// Defer the recovery report until the oscillator has passed its test.
+	if(!watchdog_reset) reportSettings();
 
 	/* Check that the RTC is running */
-	atomic_set_system_time(YEAR_2000_EPOCH, false);
+	if(!restore_clock) atomic_set_system_time(YEAR_2000_EPOCH, false);
 	time_t now = time(null);
 	while((util_delay_ms(4500)) && (now == time(null)))
 	{
@@ -1381,7 +1441,8 @@ int main(void)
 		}
 	}
 
-	sb_send_string(TEXT_RESET_OCCURRED_TXT);
+	// Watchdog startup reports the actual clock result after the RTC test.
+	if(!watchdog_reset) sb_send_string(TEXT_RESET_OCCURRED_TXT);
 
 	if(!g_device_enabled)
 	{
@@ -1391,28 +1452,42 @@ int main(void)
 	if(now == time(null))
 	{
 		recordDetectedHardwareFault(HARDWARE_FAULT_RTC);
+		restore_clock = false;
+		atomic_set_system_time(YEAR_2000_EPOCH, false);
 		RTC_init_backup();
 	}
 
-	int tries = 5;
-	/* Power the transmitter briefly so the firmware can detect whether the
-	 * frequency generator responded during startup.
-	 */
-	powerToTransmitter(ON);
-
-	while(tries && (!txIsInitialized()))
+	g_clock_estimated = restore_clock;
+	if(watchdog_reset)
 	{
-		--tries;
-		powerToTransmitter(ON);
+		recordDetectedHardwareFault(legacy_stall ? HARDWARE_FAULT_STALL : HARDWARE_FAULT_WATCHDOG);
+		if(!restore_clock) sb_send_string((char *)"* Clock unset after restart. Sync before timed use.\n");
 	}
+	bool resume_schedule = restore_clock && watchdogScheduleMatches(previous, g_event_start_epoch,
+	                                                              g_event_finish_epoch, g_days_to_run);
+	if(resume_schedule) g_schedule_day_index = previous.day;
 
-	if(!txIsInitialized())
+	// Intentional RF inhibition gives no evidence of a failed synthesizer.
+	// A hot recovered schedule uses the normal cooling path below.
+	if(restore_clock) sampleTemperatureNow();
+	if(!transmitterThermallyBlocked() && !getDisableTransmissions())
 	{
-		recordDetectedHardwareFault(HARDWARE_FAULT_TRANSMITTER);
+		for(uint8_t attempt = 0; attempt < 6 && !txIsInitialized(); ++attempt)
+			powerToTransmitter(ON);
+		if(!txIsInitialized()) recordDetectedHardwareFault(HARDWARE_FAULT_TRANSMITTER);
 	}
 
 	g_evteng_run_event_until_canceled = false;
-	g_foreground_start_event = g_device_enabled && loadedEventShouldBeEnabled(); /* Start any event stored in EEPROM */
+	// Re-evaluate the window after startup. Never relaunch a manual run,
+	// canceled window, expired day or settings changed since the checkpoint.
+	if(restore_clock)
+	{
+		reloadLoadedEventWindowFromSavedSettings();
+		g_event_canceled_by_user = !resume_schedule;
+	}
+	if(watchdog_reset) reportSettings();
+	g_foreground_start_event = g_device_enabled && (!watchdog_reset || resume_schedule) &&
+	                           loadedEventShouldBeEnabled();
 
 	atomic_write_u16(&g_evteng_sleepshutdown_seconds, 300);
 
@@ -1476,9 +1551,19 @@ int main(void)
 		suspendEvent();
 		g_go_to_sleep_now = true;
 	}
+	else if(restore_clock && !g_foreground_check_for_long_wakeup_press)
+	{
+		// A retained clock bypasses standby and its normal UART wake path.
+		// Discard partial startup input before accepting complete commands.
+		serialbus_set_rx_accepting_input(true);
+	}
 
+	// The startup RTC test and cold-start delays can exceed a watchdog period.
+	startWatchdog();
 	while(1)
 	{
+		serviceWatchdog(false);
+		serviceTransmitterFault();
 		flushSessionHistory();
 		noteSessionStarted();
 		refreshProcessorMaxEverTemperature();
@@ -1791,6 +1876,8 @@ int main(void)
 
 					while(g_go_to_sleep_now)
 					{
+						// The RTC wakes foreground once per second even in standby.
+						serviceWatchdog(true);
 						flushSessionHistory();
 						if((g_sleepType == SLEEP_FOREVER) || (g_sleepType == SLEEP_UNTIL_START_TIME))
 						{
@@ -2043,7 +2130,7 @@ int main(void)
 					}
 					else if(counted_presses == 9) // Perform software reset
 					{
-						RSTCTRL_reset();
+						resetWithoutRecovery();
 					}
 				}
 				else // not Master
@@ -2298,6 +2385,7 @@ int main(void)
 							suspendEvent();
 						}
 
+						invalidateWatchdogStamp();
 						g_isMaster = true;
 						g_evteng_event_commenced = false;
 						atomic_write_u16(&isMasterCountdownSeconds, 600);       /* Remain Master for 10 minutes */
@@ -2319,7 +2407,7 @@ int main(void)
 							now++;
 							while(now >= time(null))
 								;
-							RSTCTRL_reset();
+							resetWithoutRecovery();
 						}
 					}
 				}
@@ -4199,7 +4287,7 @@ static void recordDetectedHardwareFault(uint8_t code)
 	/* A clock that failed its startup test cannot provide trustworthy evidence
 	 * for the time of its own failure. Preserve the condition without a date. */
 	bool time_valid = code != HARDWARE_FAULT_RTC && timeIsSet();
-	recordHardwareFault(code, (uint32_t)detected_at, time_valid);
+	recordHardwareFault(code, time_valid ? (uint32_t)detected_at : 0, time_valid);
 }
 
 static void reportHardwareFaultHistory(void)
@@ -4693,7 +4781,7 @@ void __attribute__((optimize("O0"))) handleSerialBusMsgs()
 
 			case SB_MESSAGE_RESET:
 			{
-				RSTCTRL_reset();
+				resetWithoutRecovery();
 			}
 			break;
 
@@ -4704,7 +4792,7 @@ void __attribute__((optimize("O0"))) handleSerialBusMsgs()
 				{
 				}
 				GPR.GPR1 = SIGNALSLINGER_BOOT_APP_UPDATE_REQUEST;
-				RSTCTRL_reset();
+				resetWithoutRecovery();
 			}
 			break;
 
@@ -5722,6 +5810,7 @@ void __attribute__((optimize("O0"))) handleSerialBusMsgs()
 						{
 							if(!g_cloningInProgress)
 							{
+								invalidateWatchdogStamp();
 								g_cloningInProgress = true;
 								g_defer_cloned_event_start = false;
 								cancelManualTransientState();
@@ -5766,6 +5855,7 @@ void __attribute__((optimize("O0"))) handleSerialBusMsgs()
 						{
 							if((sb_buff->fields[SB_FIELD1][0] == 'M') || (sb_buff->fields[SB_FIELD1][0] == '1'))
 							{
+								invalidateWatchdogStamp();
 								g_isMaster = true;
 								atomic_write_u16(&g_evteng_sleepshutdown_seconds, 720); /* Never sleep while master; slave timeout starts after master ends */
 								atomic_write_u16(&isMasterCountdownSeconds, 600);       /* Remain Master for 10 minutes */
@@ -6713,9 +6803,11 @@ bool __attribute__((optimize("O0"))) loadedEventShouldBeEnabled()
 
 	if(dif >= -30)
 	{
-		if(!powerToTransmitter(g_device_enabled))
+		if(!txIsInitialized() && !powerToTransmitter(g_device_enabled))
 		{
 			sb_send_string(TEXT_TX_NOT_RESPONDING_TXT);
+			suspendEvent(REASON_DEVICE_DISABLED);
+			return false;
 		}
 		g_sleepType = SLEEP_AFTER_EVENT;
 		atomic_write_u16(&g_evteng_sleepshutdown_seconds, 300);
@@ -6761,7 +6853,7 @@ bool __attribute__((optimize("O0"))) launchLoadedEvent(void)
 		configRedLEDforEvent();
 	}
 
-	return launched;
+	return launched && g_evteng_event_enabled;
 }
 
 /**
@@ -6942,6 +7034,8 @@ bool activateEventEngineUsingCurrentSettings(time_t startTime, time_t finishTime
 				if(!powerToTransmitter(turnOnTransmitter))
 				{
 					sb_send_string(TEXT_TX_NOT_RESPONDING_TXT);
+					suspendEvent(REASON_DEVICE_DISABLED);
+					return false;
 				}
 
 				atomic_write_time_pair(&g_evteng_loaded_start_epoch, &g_evteng_loaded_finish_epoch, startTime, finishTime);
@@ -6971,6 +7065,8 @@ bool activateEventEngineUsingCurrentSettings(time_t startTime, time_t finishTime
  */
 void suspendEvent(SessionReason reason)
 {
+	// A stop must take effect even if the next bus operation stalls.
+	invalidateWatchdogStamp();
 	noteSessionStopped(reason);
 	g_thermal_start_pending = false;
 	keyTransmitter(OFF);
@@ -8021,6 +8117,11 @@ void reportSettings(void)
 	sb_send_string(g_tempStr);
 	sendDeviceUniqueId();
 
+	if(g_clock_estimated)
+	{
+		sb_send_string((char *)"* Clock estimated after restart. Sync when possible.\n");
+	}
+
 	if(g_hardware_error & (int)HARDWARE_NO_RTC)
 	{
 		sb_send_string(TEXT_RTC_NOT_RESPONDING_TXT);
@@ -8522,6 +8623,7 @@ void handleSerialCloning(void)
 				if((msg_id == SB_MESSAGE_MASTER) && (sb_buff->fields[SB_FIELD1][0] == 'S'))
 				{
 					extendMasterModeTimeout();
+					invalidateWatchdogStamp();
 					g_cloningInProgress = true;
 					captureCloneTimingSnapshot();
 					if(g_evteng_event_enabled && g_evteng_event_commenced &&

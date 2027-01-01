@@ -399,11 +399,8 @@ extern "C" {
  * local AVR-side communications interface.
  */
 void si5351_shutdown_comms(void);
-
-/**
- * Initialize the I2C peripheral used to communicate with the Si5351.
- */
-void si5351_start_comms(void);
+/** Caller must exclude interrupts while claiming the coalesced bus fault. */
+bool takeSi5351TransferFault(void);
 
 /**
  * Initialize the Si5351 and apply baseline device configuration.
